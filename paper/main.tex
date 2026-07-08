@@ -1,0 +1,435 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\tbm}{\textcolor{gray}{\textit{TBM}}}
+\newcommand{\cwe}[1]{\mbox{CWE-#1}}
+
+\begin{document}
+
+\title{Top-K-CWE: Taxonomy-Aware Multi-Class CWE\\Classification on MegaVul with Class-Balanced Learning\\
+\thanks{\textbf{Pre-results draft.} The methodology, pipeline, and experimental
+design are complete and unit-tested; all numeric cells marked \tbm{} (``to be
+measured'') are placeholders filled from the released evaluation pipeline once
+runs complete. Targets quoted in the text are explicitly labelled as such.}}
+
+\author{\IEEEauthorblockN{Anonymous Author(s)}
+\IEEEauthorblockA{\textit{Submitted for double-blind review}\\
+\textit{Affiliation withheld}\\
+anonymous@example.org}}
+
+\maketitle
+
+\begin{abstract}
+Most deep-learning work on software-vulnerability detection (SVD) treats the
+task as binary --- is a function vulnerable or not --- yet triage in a security
+operations centre hinges on the \emph{type} of weakness, not merely its
+presence. We study multi-class Common Weakness Enumeration (CWE) classification
+of vulnerable C/C\nobreakdash-+\nobreakdash-+ functions on MegaVul, the largest
+public function-level vulnerability dataset, under a strictly chronological
+train/validation/test split that avoids temporal leakage. On top of a strong
+class-imbalance recipe (Focal and Class-Balanced Focal losses with weighted
+oversampling), we introduce a \emph{taxonomy-aware} learning layer that injects
+the MITRE CWE-1000 hierarchy into training through two mechanisms: (M1) an
+auxiliary multi-task head over coarse CWE groups, and (M2) a hierarchy-aware
+soft-label loss that penalises confusing two CWEs from the same coarse parent
+less than a cross-group error. Both reduce exactly to the flat baseline when
+disabled, so ablations isolate the taxonomy signal. We evaluate three
+pre-trained code encoders (CodeBERT, UniXcoder, CodeT5) and a non-pretrained
+external baseline, and report not only fine-grained macro-F1 but also
+coarse-group accuracy and an in-group vs.\ cross-group error breakdown. We
+release the code and the CWE-to-coarse mapping to support reproduction. On
+$K\approx 12$ classes we target a macro-F1 of $60$--$68\%$ and a top-3 accuracy
+of $82$--$88\%$, and hypothesise that the taxonomy-aware mechanisms convert
+expensive cross-group confusions into cheaper in-group ones while maintaining
+or improving macro-F1.
+\end{abstract}
+
+\begin{IEEEkeywords}
+software vulnerability detection, CWE classification, class imbalance, code
+language models, hierarchical classification, MegaVul
+\end{IEEEkeywords}
+
+\section{Introduction}
+Deep learning for software-vulnerability detection (SVD) has matured rapidly,
+but the dominant formulation remains binary: predict whether a function
+contains a vulnerability. In practice, the downstream response depends on the
+\emph{kind} of weakness. An out-of-bounds write (\cwe{787}) calls for memory
+hardening; a missing-authorisation flaw (\cwe{862}) calls for an access-control
+review. Fine-grained CWE classification --- assigning a vulnerable function to
+a specific weakness category --- is therefore operationally valuable, yet it
+has received comparatively little attention on the largest public corpora.
+
+We target MegaVul~\cite{megavul}, currently the largest public function-level
+vulnerability dataset, with explicitly typed CWE labels spanning 169 weakness
+types collected over 2006--2023. Three difficulties make naive classification
+fragile. (i)~\emph{Severe class imbalance}: the MITRE Top-25 is heavy-tailed
+and a few CWEs dominate, so plain cross-entropy collapses onto majority
+classes. (ii)~\emph{Temporal label drift}: weakness prevalence shifts across
+the corpus's $\sim$17-year span, and random splitting leaks future patches into
+training while data duplication and label noise inflate scores~\cite{jimenez,
+croft,chakraborty}. (iii)~\emph{Same-family confusion}: errors concentrate
+\emph{within} a CWE family --- the memory group (\cwe{787}/\cwe{119}/\cwe{125}),
+the injection group (\cwe{77}/\cwe{78}), and the authorisation group
+(\cwe{862}/\cwe{269}). A flat classifier treats all confusions as equally bad,
+discarding the structure that the CWE taxonomy already encodes.
+
+We address all three. For imbalance we adopt a controlled study of Focal and
+Class-Balanced Focal losses with weighted oversampling. For temporal drift we
+use a chronological 80/10/10 split. For same-family confusion --- our central
+methodological contribution --- we make learning \emph{taxonomy-aware} by
+injecting the MITRE CWE-1000 hierarchy through two complementary mechanisms.
+
+\noindent\textbf{Contributions.}
+\begin{enumerate}
+\item A reproducible multi-class CWE benchmark on MegaVul, with a curated
+$K$-class label space drawn from the MITRE Top-25 and a chronological split that
+avoids temporal leakage.
+\item \emph{Taxonomy-aware learning}: (M1) a multi-task auxiliary head over
+coarse CWE groups, and (M2) a hierarchy-aware soft-label loss. Both are strict
+generalisations of the flat objective, enabling clean ablation.
+\item A controlled imbalance study across three pre-trained code encoders, plus
+an external non-pretrained baseline (TF-IDF + linear SVM; optional BiLSTM).
+\item A coarse-group and in-group/cross-group error analysis that quantifies
+\emph{how} the taxonomy changes the mistakes a model makes, not only how many.
+\end{enumerate}
+
+This manuscript is a pre-results draft: the pipeline is implemented and
+unit-tested, and result cells marked \tbm{} are filled from the released
+evaluation code once runs complete on a single GPU.
+
+\section{Background and Related Work}
+\textbf{Vulnerability datasets and detection.} MegaVul~\cite{megavul} provides
+$\sim$17{,}380 vulnerable C/C\nobreakdash-+\nobreakdash-+ functions with typed
+CWE labels. MVulD~\cite{mvuld}, by several MegaVul authors, fuses text, graph,
+and rendered-image modalities for \emph{binary} function-level detection and
+does not predict CWE type. VulStamp~\cite{vulstamp} uses an LLM to assess
+vulnerability \emph{severity} rather than weakness type. PrimeVul~\cite{primevul}
+re-curates Big-Vul-style data to reduce label noise but does not target a
+structured Top-25 problem. Earlier corpora (Big-Vul, Devign, DiverseVul) and
+the binary-detection literature largely sidestep fine-grained typing. To our
+knowledge no prior work releases a reproducible multi-class CWE benchmark on
+MegaVul, let alone one that injects the CWE hierarchy into training.
+
+\textbf{Class imbalance.} Focal loss~\cite{focal} down-weights easy examples;
+class-balanced loss~\cite{cbloss} reweights by the effective number of samples;
+oversampling is a simple, strong baseline~\cite{buda}. We combine these and use
+them as the foundation on which the taxonomy-aware mechanisms are layered.
+
+\textbf{Temporal evaluation and data quality.} Random splits over time-ordered
+CVE data leak future information; chronological evaluation is the accepted
+remedy~\cite{jimenez,croft}. Croft et al.~\cite{croft} estimate 20--71\% label
+noise in popular SVD datasets, motivating us to read Top-$K$ scores as a lower
+bound and to report MCC alongside macro-F1.
+
+\textbf{Hierarchical classification and label smoothing.} Exploiting a class
+hierarchy is well studied~\cite{silla}; label smoothing~\cite{smoothing}
+redistributes a small mass off the gold class. Our M2 mechanism is a structured
+label smoothing that spreads mass only over \emph{taxonomic siblings}, and our
+M1 mechanism is a multi-task instantiation of hierarchical supervision. We adapt
+both to fine-grained CWE typing on real vulnerability data.
+
+\section{Problem Formulation and Dataset}
+\textbf{Task.} Given the source text of a vulnerable function, predict its CWE
+category among $K$ classes. We adopt a single-label formulation: when a record
+carries multiple CWEs we take the first (primary) one.
+
+\textbf{Label space.} We keep records whose primary CWE lies in the MITRE
+Top-25 (2023) and drop classes with fewer than $T{=}100$ samples (counted
+before splitting). The surviving $K$ classes form the label space; we expect
+$K\approx 12$, with the exact value reported from the released statistics.
+Table~\ref{tab:classes} lists the expected classes and their coarse groups.
+
+\textbf{Chronological split.} Records are ordered by commit date; the earliest
+80\% form the training set, the next 10\% validation, and the final 10\% test.
+This prevents future patches from leaking into training. We accept and report
+the resulting mild class drift across the timeline.
+
+\begin{table}[t]
+\caption{Expected retained CWE classes, coarse group, and training support.
+Support values are filled from the released statistics.}
+\label{tab:classes}
+\centering
+\small
+\begin{tabular}{llc}
+\toprule
+\textbf{CWE} & \textbf{Coarse group} & \textbf{Train support} \\
+\midrule
+\cwe{787} (OOB write)        & memory safety     & \tbm \\
+\cwe{125} (OOB read)         & memory safety     & \tbm \\
+\cwe{119} (buffer ops)       & memory safety     & \tbm \\
+\cwe{416} (use after free)   & memory safety     & \tbm \\
+\cwe{476} (null deref)       & memory safety     & \tbm \\
+\cwe{190} (integer overflow) & numeric errors    & \tbm \\
+\cwe{77}  (command inj.)     & injection         & \tbm \\
+\cwe{78}  (OS command inj.)  & injection         & \tbm \\
+\cwe{20}  (input validation) & input validation  & \tbm \\
+\cwe{862} (missing authz)    & access control    & \tbm \\
+\cwe{269} (privilege mgmt)   & access control    & \tbm \\
+\cwe{362} (race condition)   & concurrency       & \tbm \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Method}
+\subsection{Code Encoders}
+We fine-tune three pre-trained encoders with a linear head producing $K$
+logits. \textbf{CodeBERT}~\cite{codebert} and \textbf{UniXcoder}~\cite{unixcoder}
+are RoBERTa-family models pooled at the \texttt{[CLS]}/\texttt{<s>} position.
+\textbf{CodeT5}~\cite{codet5} is a T5 encoder--decoder; since it lacks a
+\texttt{[CLS]} token we load only its encoder and pool by a masked mean over
+token states. All three expose a 768-dimensional representation, so they share
+the head architecture. Inputs are truncated to 512 tokens; dropout $p{=}0.1$
+precedes the head.
+
+\subsection{Class-Imbalance Objectives}
+We compare four fine-grained losses: standard cross-entropy (CE); weighted CE
+with $w_c \propto 1/n_c$; Focal loss~\cite{focal} with $\gamma{=}2$; and
+Class-Balanced Focal~\cite{cbloss}, which scales the focal term by the
+effective-number weight
+\begin{equation}
+w_c \;\propto\; \frac{1-\beta}{1-\beta^{\,n_c}}, \qquad \beta = 0.9999 ,
+\end{equation}
+our primary objective. We additionally evaluate weighted oversampling
+(\texttt{WeightedRandomSampler} with per-sample probability $\propto 1/n_{y_i}$),
+which composes naturally with the class-balanced loss.
+
+\subsection{CWE Taxonomy Layer}
+We map each fine CWE to a coarse parent group, anchored on MITRE's CWE-1000
+(Research Concepts) abstraction view and collapsed to a small set of pillars
+meaningful for triage: memory safety, numeric errors, injection, input
+validation, access control, and concurrency. The mapping covers all 25 Top-25
+CWEs, so it remains valid for any $K$ surviving the frequency filter; for the
+expected $K{=}12$ this yields $M{=}6$ coarse groups (Table~\ref{tab:classes}).
+A few CWEs sit at a pillar boundary; we release the full mapping so reviewers
+can inspect and contest it (Section~\ref{sec:threats}).
+
+\subsection{M1: Multi-Task Coarse Head}
+M1 adds a second linear head over the $M$ coarse groups, sharing the encoder
+with the fine head. The joint objective is
+\begin{equation}
+\mathcal{L} \;=\; \mathcal{L}_{\text{fine}} \;+\; \lambda\,\mathcal{L}_{\text{coarse}},
+\qquad \lambda = 0.3,
+\end{equation}
+where $\mathcal{L}_{\text{coarse}}$ is cross-entropy over the coarse labels
+(derived deterministically from the fine labels via the taxonomy). The coarse
+signal shapes the shared representation without changing the fine head used at
+inference; with $\lambda{=}0$ the model is the flat baseline.
+
+\subsection{M2: Hierarchy-Aware Soft Labels}
+M2 keeps $1-\varepsilon$ of the label mass on the gold class and spreads
+$\varepsilon$ uniformly over its taxonomic \emph{siblings} $S(y_i)$ (the other
+fine classes sharing its coarse parent):
+\begin{equation}
+q_{i,k} = (1-\varepsilon)\,\mathbb{1}[k{=}y_i]
+        + \frac{\varepsilon}{|S(y_i)|}\,\mathbb{1}[k\in S(y_i)] ,
+\end{equation}
+with $\varepsilon{=}0.1$; if $S(y_i)=\varnothing$ the mass stays on the gold
+class. The loss is a soft-target, optionally class-balanced focal cross-entropy
+\begin{equation}
+\mathcal{L}_{\text{M2}} = -\,\alpha_{y_i}\!\sum_{k} q_{i,k}\,(1-p_{i,k})^{\gamma}\,\log p_{i,k},
+\end{equation}
+where $p_i = \mathrm{softmax}(\text{logits}_i)$, $\alpha$ are the class-balanced
+weights, and $\gamma$ is the focal parameter. Crucially, with $\varepsilon{=}0$
+this reduces \emph{exactly} to (CB-)Focal, so enabling M2 isolates the taxonomy
+effect and nothing else. Confusing two memory-safety CWEs is then cheaper than
+confusing a memory-safety CWE with an access-control one.
+
+\subsection{Non-Pretrained Baselines}
+To provide an external reference beyond the encoder$\times$loss grid, we add
+non-pretrained baselines that consume the identical chronological split and emit
+the identical metric schema: a TF-IDF (character $n$-gram) + linear-SVM
+classifier (required, CPU-only) and an optional from-scratch BiLSTM.
+
+\subsection{Training and Evaluation Protocol}
+We optimise with AdamW ($\eta_0{=}2\!\times\!10^{-5}$, weight decay $0.01$), 10\%
+linear warmup, linear decay, gradient clipping at $1.0$, and mixed precision
+(fp16). Training runs up to 10 epochs at batch size 16 with early stopping
+(patience 3 on validation macro-F1); gradient accumulation preserves the
+effective batch when a configuration does not fit. The two main candidates and
+the taxonomy-aware configurations are run at seeds $\{42,1,7\}$ and reported as
+mean $\pm$ std. We report macro-F1 (primary), weighted-F1, top-1/top-3 accuracy,
+MCC, and a row-normalised confusion matrix, \emph{plus} coarse-group macro-F1,
+coarse top-1 accuracy, and the share of fine errors that are in-group
+(same coarse parent) vs.\ cross-group.
+
+\section{Experimental Setup}
+\textbf{Research questions.}
+\textbf{RQ1}: how well do pre-trained code encoders classify the $K$-class
+Top-25 subset under the chronological split?
+\textbf{RQ2}: what do the loss function and oversampling contribute, and which
+combination is best?
+\textbf{RQ3}: do the taxonomy-aware mechanisms (M1, M2, M1+M2) reduce
+cross-group confusion and improve macro-F1 over the matched non-hierarchical
+configuration?
+\textbf{RQ4}: which classes/groups remain hardest, and what systematic
+confusions emerge?
+
+\textbf{Configuration matrix.} Table~\ref{tab:matrix} lists the phased grid: a
+single-seed imbalance core (to pick the strongest encoder), the main candidates
+at three seeds, the taxonomy-aware contribution at three seeds on the strongest
+encoder, and the external baseline.
+
+\textbf{Hardware and budget.} All runs target a single NVIDIA RTX~3090 (24\,GB).
+A run takes $\sim$1--1.5\,h (10 epochs over $\sim$9.6K functions, batch 16, 512
+tokens, fp16; typically early-stopping at 6--8 epochs), for a total of
+$\sim$25--35 GPU-hours; a full single-seed table is available in $\sim$12--16\,h.
+Configurations that exceed 24\,GB use batch size 8 with gradient accumulation 2.
+
+\begin{table}[t]
+\caption{Phased experiment matrix on a single RTX 3090.}
+\label{tab:matrix}
+\centering
+\small
+\begin{tabular}{p{0.06\columnwidth}p{0.5\columnwidth}p{0.28\columnwidth}}
+\toprule
+\textbf{Ph.} & \textbf{Configuration} & \textbf{Seeds} \\
+\midrule
+A & \{CodeBERT, UniXcoder, CodeT5\} $\times$ \{CE, Focal\} & 1 (42) \\
+B & \{UniXcoder, CodeT5\} $\times$ CB-Focal + oversample & 3 (42,1,7) \\
+C & strongest encoder + \{M1, M2, M1+M2\} & 3 (42,1,7) \\
+D & TF-IDF+SVM (req.); BiLSTM (opt.) & 1 (42) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Results}
+We report the planned tables with placeholders; numbers are filled from the
+released pipeline. \emph{All \tbm{} cells are to be measured.}
+
+\textbf{RQ1 (overall performance).} Table~\ref{tab:main} reports the headline
+metrics for the main configurations.
+
+\begin{table}[t]
+\caption{Main results (mean over seeds). Higher is better.}
+\label{tab:main}
+\centering
+\small
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Config} & \textbf{macro-F1} & \textbf{w-F1} & \textbf{top-1} & \textbf{top-3} & \textbf{MCC} \\
+\midrule
+UniXcoder CB-Focal+OS & \tbm & \tbm & \tbm & \tbm & \tbm \\
+CodeT5 CB-Focal+OS    & \tbm & \tbm & \tbm & \tbm & \tbm \\
+\midrule
+TF-IDF + SVM          & \tbm & \tbm & \tbm & \tbm & \tbm \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{RQ2 (imbalance ablation).} Table~\ref{tab:ablation} isolates the
+contribution of each imbalance component on the strongest encoder.
+
+\begin{table}[t]
+\caption{Imbalance ablation on the strongest encoder (macro-F1).}
+\label{tab:ablation}
+\centering
+\small
+\begin{tabular}{lc}
+\toprule
+\textbf{Variant} & \textbf{macro-F1} \\
+\midrule
+CE                                & \tbm \\
+\;+ Focal                         & \tbm \\
+\;+ Class-Balanced weighting      & \tbm \\
+\;+ Weighted oversampling (full)  & \tbm \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{RQ3 (taxonomy-aware contribution).} Table~\ref{tab:taxo} is the central
+result: it compares the matched non-hierarchical system against M1, M2, and
+M1+M2, reporting fine macro-F1, coarse macro-F1, and the in-group error rate.
+We hypothesise that the taxonomy-aware variants raise coarse macro-F1 and the
+in-group error share (confusions become cheaper) while holding or improving
+fine macro-F1.
+
+\begin{table}[t]
+\caption{Taxonomy-aware ablation on the strongest encoder. ``In-group'' is the
+share of fine errors that stay within the true coarse parent (higher means
+cheaper mistakes).}
+\label{tab:taxo}
+\centering
+\small
+\begin{tabular}{lccc}
+\toprule
+\textbf{Config} & \textbf{macro-F1} & \textbf{coarse-F1} & \textbf{in-group err.} \\
+\midrule
+CB-Focal + OS (base) & \tbm & \tbm & \tbm \\
+\;+ M1 (multi-task)  & \tbm & \tbm & \tbm \\
+\;+ M2 (hier.\ soft) & \tbm & \tbm & \tbm \\
+\;+ M1 + M2          & \tbm & \tbm & \tbm \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{RQ4 (error analysis).} Figure~\ref{fig:cm} shows the row-normalised
+confusion matrix of the best system. We expect systematic confusion within the
+memory group (\cwe{787}/\cwe{119}/\cwe{125}) and the injection group
+(\cwe{77}/\cwe{78}), and the lowest recall on the authorisation classes
+(\cwe{862},\cwe{269}), where intra-function signal is weakest.
+
+\begin{figure}[t]
+\centering
+\fbox{\begin{minipage}[c][0.42\columnwidth][c]{0.9\columnwidth}
+\centering\textit{Row-normalised confusion matrix\\(best system) --- \tbm,
+generated by the released evaluation code.}
+\end{minipage}}
+\caption{Confusion matrix of the best configuration (placeholder).}
+\label{fig:cm}
+\end{figure}
+
+\section{Discussion and Threats to Validity}
+\label{sec:threats}
+\textbf{Construct validity of the mapping.} The CWE-to-coarse grouping is
+partly subjective; some CWEs sit at a pillar boundary. We anchor it on CWE-1000
+and release it publicly so it can be audited and revised, and we report
+coarse-level metrics so the mapping's effect is transparent.
+\textbf{Label noise.} Following~\cite{croft}, we read Top-$K$ accuracy as a
+lower bound and report MCC alongside macro-F1.
+\textbf{Temporal drift.} The chronological split induces class-prevalence drift
+between train and test; we report the per-split composition rather than hiding
+it.
+\textbf{External validity.} Results pertain to C/C\nobreakdash-+\nobreakdash-+
+functions in MegaVul; generalisation to other languages and project
+distributions is future work.
+\textbf{Single-label simplification.} Taking the primary CWE discards secondary
+labels; a multi-label extension is a natural next step.
+
+\section{Conclusion}
+We presented Top-K-CWE, a reproducible multi-class CWE classification study on
+MegaVul with a chronological split and a taxonomy-aware learning layer (a
+multi-task coarse head and a hierarchy-aware soft-label loss) that injects the
+MITRE CWE-1000 structure into training. Beyond fine-grained accuracy, we measure
+how the taxonomy reshapes errors via coarse-group metrics and an
+in-group/cross-group breakdown. The pipeline and the CWE mapping are released;
+final numbers are filled from the evaluation code once runs complete.
+
+\begin{thebibliography}{00}
+\bibitem{megavul} C. Ni, L. Shen, X. Yang, Y. Zhu, and S. Wang, ``MegaVul: A C/C++ vulnerability dataset with comprehensive code representations,'' in \emph{Proc. MSR}, 2024, pp.\ 738--742.
+\bibitem{mvuld} C. Ni, X. Guo, Y. Zhu, X. Xu, and X. Yang, ``MVulD: Function-level vulnerability detection through fusing multi-modal knowledge,'' in \emph{Proc. ASE (Industry Challenge)}, 2023, pp.\ 1911--1918.
+\bibitem{vulstamp} H. Shen \emph{et al.}, ``VulStamp: Vulnerability assessment using large language model,'' \emph{arXiv:2506.11484}, 2025.
+\bibitem{primevul} Y. Ding \emph{et al.}, ``Vulnerability detection with code language models: How far are we? (PrimeVul),'' in \emph{Proc. ICSE}, 2025.
+\bibitem{codebert} Z. Feng \emph{et al.}, ``CodeBERT: A pre-trained model for programming and natural languages,'' in \emph{Findings of EMNLP}, 2020.
+\bibitem{unixcoder} D. Guo, S. Lu, N. Duan, Y. Wang, M. Zhou, and J. Yin, ``UniXcoder: Unified cross-modal pre-training for code representation,'' in \emph{Proc. ACL}, 2022.
+\bibitem{codet5} Y. Wang, W. Wang, S. Joty, and S. C. H. Hoi, ``CodeT5: Identifier-aware unified pre-trained encoder-decoder models for code understanding and generation,'' in \emph{Proc. EMNLP}, 2021, pp.\ 8696--8708.
+\bibitem{focal} T.-Y. Lin, P. Goyal, R. Girshick, K. He, and P. Doll\'ar, ``Focal loss for dense object detection,'' in \emph{Proc. ICCV}, 2017.
+\bibitem{cbloss} Y. Cui, M. Jia, T.-Y. Lin, Y. Song, and S. Belongie, ``Class-balanced loss based on effective number of samples,'' in \emph{Proc. CVPR}, 2019.
+\bibitem{buda} M. Buda, A. Maki, and M. A. Mazurowski, ``A systematic study of the class imbalance problem in convolutional neural networks,'' \emph{Neural Networks}, vol.\ 106, pp.\ 249--259, 2018.
+\bibitem{smoothing} C. Szegedy, V. Vanhoucke, S. Ioffe, J. Shlens, and Z. Wojna, ``Rethinking the inception architecture for computer vision,'' in \emph{Proc. CVPR}, 2016.
+\bibitem{silla} C. N. Silla and A. A. Freitas, ``A survey of hierarchical classification across different application domains,'' \emph{Data Mining and Knowledge Discovery}, vol.\ 22, pp.\ 31--72, 2011.
+\bibitem{jimenez} M. Jimenez \emph{et al.}, ``The importance of accounting for real-world labelling when predicting software vulnerabilities,'' in \emph{Proc. ESEC/FSE}, 2019.
+\bibitem{croft} R. Croft, M. A. Babar, and M. M. Kholoosi, ``Data quality for software vulnerability datasets,'' in \emph{Proc. ICSE}, 2023.
+\bibitem{chakraborty} S. Chakraborty, R. Krishna, Y. Ding, and B. Ray, ``Deep learning based vulnerability detection: Are we there yet?'' \emph{IEEE Trans. Softw. Eng.}, vol.\ 48, no.\ 9, 2021.
+\bibitem{mitre25} MITRE, ``2023 CWE Top-25 most dangerous software weaknesses,'' and ``CWE-1000: Research concepts view,'' 2023.
+\end{thebibliography}
+
+\end{document}

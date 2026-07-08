@@ -1,0 +1,22 @@
+# M2 (hierarchy-aware soft labels) on UniXcoder.
+# Builds on the main CB-Focal + oversample recipe; toggles the taxonomy signal.
+data_dir: data/processed
+out_dir:  outputs/unixcoder_cbfocal_hier
+model: unixcoder
+max_length: 512
+dropout: 0.1
+batch_size: 16
+lr: 2.0e-5
+weight_decay: 0.01
+epochs: 10
+early_stop_patience: 3
+num_workers: 2
+loss: cb_focal
+gamma: 2.0
+beta:  0.9999
+oversample: true
+mtl: false
+mtl_lambda: 0.3
+hier: true
+hier_smoothing: 0.1
+grad_accum_steps: 1

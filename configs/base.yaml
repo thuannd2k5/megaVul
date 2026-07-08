@@ -1,0 +1,35 @@
+# Shared defaults. Concrete configs (codebert_ce.yaml, unixcoder_cbfocal.yaml,
+# ...) override the few fields that differ.
+
+data_dir: data/processed
+out_dir:  outputs/base
+
+# Model
+model: unixcoder           # codebert | unixcoder | graphcodebert
+max_length: 512
+dropout: 0.1
+
+# Optimisation
+batch_size: 16
+lr: 2.0e-5
+weight_decay: 0.01
+epochs: 10
+early_stop_patience: 3
+num_workers: 2
+
+# Loss
+loss: ce                   # ce | weighted_ce | focal | cb_focal
+gamma: 2.0                 # focal focusing parameter
+beta:  0.9999              # class-balanced reweighting (Cui et al., 2019)
+
+# Sampling
+oversample: false
+
+# Taxonomy-aware learning (paper's methodological contribution)
+mtl: false                 # M1: add an auxiliary coarse-group head
+mtl_lambda: 0.3            # weight of the coarse-head loss in the joint objective
+hier: false                # M2: hierarchy-aware (sibling-smoothed) fine loss
+hier_smoothing: 0.1        # mass moved from the gold class to its CWE siblings
+
+# Memory / throughput
+grad_accum_steps: 1        # raise to keep effective batch when batch_size drops
